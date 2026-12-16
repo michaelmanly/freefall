@@ -1491,6 +1491,10 @@ class Session:
                     seq=f.seq,
                     label=self.status,
                     mode=self.mode,
+                    # The application this session is really bound to (None: the whole
+                    # screen), so a controller can check it before it trusts any command.
+                    target_app=self.target_app,
+                    capture=self.capture_mode,
                     tasks=await self.call("tasks"),
                 )
             case "tasks":

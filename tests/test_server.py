@@ -439,7 +439,10 @@ def test_fallback_starts_capture_and_simulates(monkeypatch, tmp_path):
     async def run():
         bridge = Bridge()
         try:
-            assert (await bridge.call("observe"))["mode"] == "dry-run"
+            seen = await bridge.call("observe")
+            assert seen["mode"] == "dry-run"
+            # A controller can see what the session is really bound to (None: the whole screen).
+            assert seen["target_app"] is None and seen["capture"] == "screen"
             assert "simulated" in (await bridge.call("act", lines=["click 2 3"]))[0]
             for mode in ("background", "drive"):
                 with pytest.raises(ValueError):

@@ -27,6 +27,9 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    /// Stay connected after the connection check and serve the brain's own tasks (from its MCP
+    /// server) until Esc twice or `seconds` run out, instead of exiting at once.
+    pub hold: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -37,6 +40,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         private: None,
         fake: false,
         seconds: 30,
+        hold: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -48,6 +52,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
+            "--hold" => a.hold = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -63,6 +68,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.mode == Mode::Drive {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
+    if a.hold && a.text.is_some() {
+        return Err("--hold serves the brain's tasks; it takes no --text".into());
+    }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
@@ -70,7 +78,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
 }
 
 pub const USAGE: &str =
-    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--hold]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -192,6 +200,10 @@ pub fn run_with_output(
     output(format!("session {} with {}", created.session, created.brain));
     c.capture_once()?;
     let outcome = match &a.text {
+        None if a.hold => {
+            let start = Instant::now();
+            hold_session(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+        }
         None => Ok(()), // a connection check
         Some(text) => {
             c.send_text(text)?;
@@ -220,6 +232,37 @@ pub fn run_with_output(
         output(format!("released: {}", released.join(", ")));
     }
     outcome
+}
+
+/// Stay connected and answer the brain (frames, commands it sends for tasks started over its MCP
+/// server) until the user stops everything with Esc twice or `budget` runs out. A run that ends
+/// by budget is a normal end: nothing is left held (the caller releases input).
+fn hold_session<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+) -> Result<(), String> {
+    let mut last_frame = Duration::ZERO;
+    loop {
+        let now = elapsed();
+        let remaining = budget.saturating_sub(now);
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok(());
+        }
+        c.pump(remaining.min(Duration::from_millis(100)))?;
+        if c.stopped() {
+            return Ok(());
+        }
+        let now = elapsed();
+        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+            c.capture_once()?;
+            last_frame = elapsed();
+        }
+    }
 }
 
 /// Answer the brain until the task ends. `Ok` when it is done or the user
@@ -271,6 +314,14 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn hold_keeps_the_session_open_and_refuses_a_task_text() {
+        let args = |v: &[&str]| parse_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(args(&["--hold", "--private", "Fixture"]).unwrap().hold);
+        assert!(!args(&[]).unwrap().hold);
+        assert!(args(&["--hold", "--text", "x"]).is_err());
     }
 
     #[test]
